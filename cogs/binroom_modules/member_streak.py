@@ -1,9 +1,10 @@
+import math
 from datetime import datetime, timedelta, timezone
 
 import discord
-from discord import SeparatorSpacing
+from discord import ButtonStyle, SeparatorSpacing
 from discord.ext import commands
-from discord.ui import Container, LayoutView, Separator, TextDisplay
+from discord.ui import ActionRow, Button, Container, LayoutView, Separator, TextDisplay
 
 import config
 from database import (
@@ -15,7 +16,8 @@ from database import (
 
 WIB = timezone(timedelta(hours=7))
 
-def str_ke_discord_timestamp(str_tgl:str|None, flag:str="D") -> str:
+
+def str_ke_discord_timestamp(str_tgl: str | None, flag: str = "D") -> str:
     if not str_tgl:
         return "-"
     try:
@@ -26,12 +28,130 @@ def str_ke_discord_timestamp(str_tgl:str|None, flag:str="D") -> str:
         return str_tgl
 
 
+class LeaderboardStreakView(LayoutView):
+    def __init__(
+        self,
+        data_leaderboard: list[dict],
+        author_id: int,
+        per_halaman: int = 10,
+        timeout: float = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.data_leaderboard = data_leaderboard
+        self.author_id = author_id
+        self.per_halaman = per_halaman
+        self.halaman = 1
+        self.total_halaman = max(1, math.ceil(len(data_leaderboard) / per_halaman))
+        self.message: discord.Message | None = None
+        
+        self.bikin_tampilan()
+    
+    def bikin_tampilan(self, semua_nonaktif:bool=False):
+        self.clear_items()
+        
+        container = Container(accent_color=config.pengaturan.warna_aika)
+        container.add_item(TextDisplay(content="### 🏆  Leaderboard Streak Nimbrung BinRoom"))
+        container.add_item(Separator(spacing=SeparatorSpacing.small, visible=False))
+        
+        if not self.data_leaderboard:
+            container.add_item(
+                TextDisplay(content="_Belum ada member yang memiliki streak berjalan._")
+            )
+        else:
+            mulai = (self.halaman - 1) * self.per_halaman
+            selesai = mulai + self.per_halaman
+            data_halaman = self.data_leaderboard[mulai:selesai]
+            
+            papan_skor = []
+            medals = ["🥇", "🥈", "🥉"]
+            
+            for index, data in enumerate(data_halaman, start=mulai + 1):
+                peringkat = medals[index - 1] if index <= 3 else f"`#{index}`"
+                papan_skor.append(
+                    f"- {peringkat} <@{data['user_id']}> — **{data['streak_skrg']} hari** _(rekor: {data['streak_terlama']} hari)_"
+                )
+            container.add_item(TextDisplay(content="\n".join(papan_skor)))
+        
+        container.add_item(Separator(spacing=SeparatorSpacing.small))
+        container.add_item(
+            TextDisplay(
+                content="-# Tetap aktif nimbrung tiap hari buat mempertahankan posisi top-mu!"
+            )
+        )
+        self.add_item(container)
+        
+        baris_navigasi = ActionRow()
+        
+        tombol_sebelumnya = Button(
+            style=ButtonStyle.blurple,
+            label="◀",
+            disabled=semua_nonaktif or self.halaman <= 1,
+        )
+        tombol_sebelumnya.callback = self.halaman_sebelumnya
+        
+        tombol_indikator = Button(
+            style=ButtonStyle.secondary,
+            label=f"{self.halaman}/{self.total_halaman}",
+            disabled=True,
+        )
+        
+        tombol_berikutnya = Button(
+            style=ButtonStyle.blurple,
+            label="▶",
+            disabled=semua_nonaktif or self.halaman >= self.total_halaman,
+        )
+        tombol_berikutnya.callback = self.halaman_berikutnya
+        
+        baris_navigasi.add_item(tombol_sebelumnya)
+        baris_navigasi.add_item(tombol_indikator)
+        baris_navigasi.add_item(tombol_berikutnya)
+        self.add_item(baris_navigasi)
+    
+    async def interaction_check(self, interaction:discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "💢 Hanya pemanggil command yang bisa mengganti halaman ini.",
+                ephemeral=True,
+            )
+            return False
+        return True
+    
+    async def halaman_sebelumnya(self, interaction:discord.Interaction):
+        if self.halaman > 1:
+            self.halaman -= 1
+            self.bikin_tampilan()
+            await interaction.response.edit_message(
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+    
+    async def halaman_berikutnya(self, interaction:discord.Interaction):
+        if self.halaman < self.total_halaman:
+            self.halaman += 1
+            self.bikin_tampilan()
+            await interaction.response.edit_message(
+                view=self,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+    
+    async def on_timeout(self):
+        if self.message:
+            self.bikin_tampilan(semua_nonaktif=True)
+            try:
+                await self.message.edit(
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                pass
+
+
 class MemberStreak(commands.Cog):
     def __init__(self, bot:commands.Bot):
         self.bot = bot
     
     @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
+    async def on_message(self, message:discord.Message):
         if message.author.bot or not message.guild:
             return
         
@@ -44,30 +164,36 @@ class MemberStreak(commands.Cog):
         container = discord.ui.Container(accent_color=message.author.color)
         
         if status == "streak_naik":
-            container.add_item(discord.ui.TextDisplay(
-                content=f"### 🔥 Streak nimbrung +1! Sekarang: __{hasil['streak_skrg']} hari__"
-            ))
-            try:
-                await message.reply(view=LayoutView().add_item(container), delete_after=10)
-            except discord.HTTPException:
-                pass
-            
-        elif status == "streak_reset":
-            container.add_item(discord.ui.TextDisplay(
-                content="Hai lagi! Streak nimbrungmu balik ke 0 karena kemarin absen yah."
-            ))
-            container.add_item(Separator(spacing=SeparatorSpacing.small))
-            container.add_item(discord.ui.TextDisplay(
-                content=f"### 🔥 Streak nimbrung +1! Sekarang: __{hasil['streak_skrg']} hari__"
-            ))
+            container.add_item(
+                discord.ui.TextDisplay(
+                    content=f"### 🔥 Streak nimbrung +1! Sekarang: __{hasil['streak_skrg']} hari__"
+                )
+            )
             try:
                 await message.reply(view=LayoutView().add_item(container), delete_after=10)
             except discord.HTTPException:
                 pass
         
+        elif status == "streak_reset":
+            container.add_item(
+                discord.ui.TextDisplay(
+                    content="Hai lagi! Streak nimbrungmu balik ke 0 karena kemarin absen yah."
+                )
+            )
+            container.add_item(Separator(spacing=SeparatorSpacing.small))
+            container.add_item(
+                discord.ui.TextDisplay(
+                    content=f"### 🔥 Streak nimbrung +1! Sekarang: __{hasil['streak_skrg']} hari__"
+                )
+            )
+            try:
+                await message.reply(view=LayoutView().add_item(container), delete_after=10)
+            except discord.HTTPException:
+                pass
+    
     @commands.hybrid_group(
         name="streak",
-        description="Mengecek atau mengelola streak nimbrung di BinRoom."
+        description="Mengecek atau mengelola streak nimbrung di BinRoom.",
     )
     async def streak(self, ctx:commands.Context):
         if ctx.invoked_subcommand is None:
@@ -76,7 +202,7 @@ class MemberStreak(commands.Cog):
     @streak.command(
         name="user",
         aliases=["cek", "check"],
-        description="Mengecek streak nimbrung kamu atau member lain di BinRoom."
+        description="Mengecek streak nimbrung kamu atau member lain di BinRoom.",
     )
     async def user(self, ctx:commands.Context, target:discord.Member|None=None):
         target = target or ctx.author
@@ -123,13 +249,13 @@ class MemberStreak(commands.Cog):
         
         await ctx.reply(
             view=LayoutView().add_item(container),
-            allowed_mentions=discord.AllowedMentions.none()
+            allowed_mentions=discord.AllowedMentions.none(),
         )
     
     @streak.command(
         name="reset",
         aliases=["hapus", "clear", "flush", "delete"],
-        description="Nge-reset streak nimbrungmu sendiri (Gabisa dibalikin!)."
+        description="Nge-reset streak nimbrungmu sendiri (Gabisa dibalikin!).",
     )
     async def hapus_streak(self, ctx:commands.Context):
         await ctx.defer(ephemeral=True)
@@ -141,52 +267,42 @@ class MemberStreak(commands.Cog):
         if berhasil:
             container.add_item(TextDisplay(content="🗑️ **Streak Nimbrungmu Berhasil Dihapus**"))
             container.add_item(Separator(spacing=SeparatorSpacing.small, visible=False))
-            container.add_item(TextDisplay(content="Seluruh riwayat streak nimbrung milikmu telah direset ke 0 hari."))
+            container.add_item(
+                TextDisplay(
+                    content="Seluruh riwayat streak nimbrung milikmu telah direset ke 0 hari."
+                )
+            )
         else:
             container.add_item(TextDisplay(content="⚠️ **Data Streak Tidak Ditemukan**"))
             container.add_item(Separator(spacing=SeparatorSpacing.small, visible=False))
-            container.add_item(TextDisplay(content="Kamu belum memiliki catatan streak di BinRoom."))
-            
+            container.add_item(
+                TextDisplay(content="Kamu belum memiliki catatan streak di BinRoom.")
+            )
+        
         await ctx.reply(
             view=LayoutView().add_item(container),
-            ephemeral=True
+            ephemeral=True,
         )
     
     @streak.command(
         name="leaderboard",
         aliases=["top", "lb"],
-        description="Papan peringkat streak nimbrung tertinggi di BinRoom."
+        description="Papan peringkat streak nimbrung tertinggi di BinRoom.",
     )
     async def leaderboard(self, ctx:commands.Context):
         await ctx.defer()
-        top_members = await baca_leaderboard_streak(limit=10)
+        top_members = await baca_leaderboard_streak(limit=100)
         
-        container = Container(accent_color=config.pengaturan.warna_aika)
-        
-        container.add_item(TextDisplay(content="### 🏆  Leaderboard Streak Nimbrung BinRoom"))
-        container.add_item(Separator(spacing=SeparatorSpacing.small, visible=False))
-        
-        if not top_members:
-            container.add_item(TextDisplay(content="_Belum ada member yang memiliki streak berjalan._"))
-        else:
-            papan_skor = []
-            medals = ["🥇", "🥈", "🥉"]
-            
-            for index, data in enumerate(top_members, start=1):
-                peringkat = medals[index - 1] if index <= 3 else f"`#{index}`"
-                papan_skor.append(
-                    f"- {peringkat} <@{data['user_id']}> — **{data['streak_skrg']} hari** _(rekor: {data['streak_terlama']} hari)_"
-                )
-            container.add_item(TextDisplay(content="\n".join(papan_skor)))
-            
-        container.add_item(Separator(spacing=SeparatorSpacing.small))
-        container.add_item(TextDisplay(content="-# Tetap aktif nimbrung tiap hari buat mempertahankan posisi top-mu!"))
-        
-        await ctx.reply(
-            view=LayoutView().add_item(container),
-            allowed_mentions=discord.AllowedMentions.none()
+        view = LeaderboardStreakView(
+            data_leaderboard=top_members,
+            author_id=ctx.author.id,
+            per_halaman=10,
+        )
+        view.message = await ctx.reply(
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
 
-async def setup(bot:commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(MemberStreak(bot))

@@ -1,3 +1,4 @@
+import asyncio
 import collections
 import re
 from datetime import UTC, datetime, time, timedelta, timezone
@@ -29,6 +30,7 @@ class StatistikHarian(commands.Cog):
         self.vc_join_times: dict[int, datetime] = {}
         self.tanggal_aktif: str = datetime.now(WIB).strftime("%Y-%m-%d")
         self._tanggal_laporan_tertunda: str | None = None
+        self._lock_pergantian = asyncio.Lock()
     
     async def cog_load(self):
         await self._muat_statistik()
@@ -115,7 +117,7 @@ class StatistikHarian(commands.Cog):
             if self._tanggal_laporan_tertunda is None and hari_ini != self.tanggal_aktif:
                 await self._proses_pergantian_hari(self.tanggal_aktif)
                 return
-        
+            
             await database.save_daily_stats(self.data_stats, self.tanggal_aktif)
         except Exception as e:  # noqa: BLE001
             print(f"⚠️ [Aika] Database Daily Stats: gagal menyimpan ({e})", flush=True)
@@ -169,57 +171,74 @@ class StatistikHarian(commands.Cog):
         except Exception as e:  # noqa: BLE001
             print(f"⚠️ [SQLite] Database Daily Stats: gagal reset ({e})", flush=True)
     
-    async def _kirim_laporan_harian(self, tanggal_ref:datetime):
+    async def _kirim_laporan_harian(self, tanggal_ref:datetime) -> bool:
         if not ID_CHANNEL_LOG:
             print("⚠️ [Daily Stats] ID_CHANNEL_LOG belum diatur di config.", flush=True)
-            return
+            return False
         
         self._flush_durasi_vc_aktif()
+        terkirim = False
         
-        for guild in self.bot.guilds:
-            channel = guild.get_channel(ID_CHANNEL_LOG)
-            if channel is None:
+        channel = self.bot.get_channel(ID_CHANNEL_LOG)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(ID_CHANNEL_LOG)
+            except discord.HTTPException as e:
+                print(f"⚠️ [Daily Stats] Gagal fetch channel logging {ID_CHANNEL_LOG}: {e}", flush=True)
+                return False
+        
+        if isinstance(channel, discord.abc.Messageable):
+            guild = getattr(channel, "guild", None)
+            container = self._buat_container_laporan(guild, tanggal_ref)
+            if container.children:
                 try:
-                    fetched = await self.bot.fetch_channel(ID_CHANNEL_LOG)
-                    if getattr(fetched, "guild", None) == guild:
-                        channel = fetched
-                except discord.HTTPException:
-                    channel = None
-            
-            if isinstance(channel, discord.abc.Messageable):
-                container = self._buat_container_laporan(guild, tanggal_ref)
-                if container.children:
-                    try:
-                        await channel.send(view=discord.ui.LayoutView().add_item(container))
-                    except discord.HTTPException as e:
-                        print(
-                            f"⚠️ [Daily Stats] Gagal mengirim laporan ke #{getattr(channel, \
-                            'name', ID_CHANNEL_LOG)}: {e}", flush=True
-                        )
+                    view = discord.ui.LayoutView()
+                    view.add_item(container)
+                    await channel.send(view=view)
+                    terkirim = True
+                    print(
+                        f"✅ [Daily Stats] Laporan harian ({tanggal_ref.strftime('%Y-%m-%d')}) "
+                        f"berhasil dikirim ke #{getattr(channel, 'name', ID_CHANNEL_LOG)}.",
+                        flush=True
+                    )
+                except discord.HTTPException as e:
+                    print(
+                        f"⚠️ [Daily Stats] Gagal mengirim laporan ke #{getattr(channel, 'name', ID_CHANNEL_LOG)}: {e}",
+                        flush=True
+                    )
+        return terkirim
     
     async def _proses_pergantian_hari(self, tanggal_laporan_str:str):
         """Ngirim laporan kalo hari udah lewat trus nge-reset statistiknya."""
-        hari_ini = datetime.now(WIB).strftime("%Y-%m-%d")
-        try:
-            dt_laporan = datetime.strptime(tanggal_laporan_str, "%Y-%m-%d").replace(tzinfo=WIB)
-        except ValueError:
-            dt_laporan = datetime.now(WIB) - timedelta(days=1)
-        
-        try:
-            await self._kirim_laporan_harian(dt_laporan)
-        finally:
-            self._tanggal_laporan_tertunda = None
-            await self._reset_statistik(hari_ini)
+        async with self._lock_pergantian:
+            hari_ini = datetime.now(WIB).strftime("%Y-%m-%d")
+            
+            if self._tanggal_laporan_tertunda is None and self.tanggal_aktif == hari_ini:
+                return
+            
+            try:
+                dt_laporan = datetime.strptime(tanggal_laporan_str, "%Y-%m-%d").replace(tzinfo=WIB)
+            except ValueError:
+                dt_laporan = datetime.now(WIB) - timedelta(days=1)
+            
+            print(f"🔄 [Daily Stats] Memproses laporan harian untuk tanggal {tanggal_laporan_str}...", flush=True)
+            try:
+                await self._kirim_laporan_harian(dt_laporan)
+            except Exception as e:  # noqa: BLE001
+                print(f"⚠️ [Daily Stats] Error tak terduga saat mengirim laporan: {e}", flush=True)
+            finally:
+                self._tanggal_laporan_tertunda = None
+                await self._reset_statistik(hari_ini)
     
     async def _pastikan_hari_aktif(self):
         """Memastikan kalo statistik lgsg ke-update kalo udah keesokan harinya"""
-        if self._tanggal_laporan_tertunda is not None:
+        if self._tanggal_laporan_tertunda is not None or self._lock_pergantian.locked():
             return
         hari_ini = datetime.now(WIB).strftime("%Y-%m-%d")
         if hari_ini != self.tanggal_aktif:
             await self._proses_pergantian_hari(self.tanggal_aktif)
     
-    def _tambah_stat(self, key:str, value:int=1):
+    def _tambah_stat(self, key: str, value: int = 1):
         self.data_stats[key] += value
     
     @staticmethod
@@ -234,7 +253,7 @@ class StatistikHarian(commands.Cog):
         else:
             return f"{s} detik"
     
-    def _buat_container_laporan(self, guild:discord.Guild, tanggal_ref:datetime) -> discord.ui.Container:
+    def _buat_container_laporan(self, guild: discord.Guild | None, tanggal_ref: datetime) -> discord.ui.Container:
         hari_str = HARI_INDONESIA.get(tanggal_ref.strftime("%A"), tanggal_ref.strftime("%A"))
         tgl_str = tanggal_ref.strftime("%d")
         bulan_str = BULAN_INDONESIA.get(tanggal_ref.month, tanggal_ref.strftime("%B"))
@@ -242,11 +261,12 @@ class StatistikHarian(commands.Cog):
         
         container = discord.ui.Container(accent_color=pengaturan.warna_aika)
         
-        judul = f"## 📄 Laporan Harian Statistik Server\n (Edisi {hari_str}, {tgl_str} {bulan_str} {tahun_str})"
+        judul = f"## 📄 Laporan Harian Statistik Server\n(Edisi {hari_str}, {tgl_str} {bulan_str} {tahun_str})"
         container.add_item(discord.ui.TextDisplay(content=judul))
         container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
         
         icon_url = guild.icon.url if guild and guild.icon else None
+        blok_kategori: list[str] = []
         
         # bagian 1: aktivitas chat
         poin_f1 = []
@@ -260,16 +280,7 @@ class StatistikHarian(commands.Cog):
             poin_f1.append(f"• 📃 {self.data_stats['media_dikirim']} media/attachment dikirim")
         
         if poin_f1:
-            isi_f1 = "\n".join(poin_f1)
-            teks_f1 = discord.ui.TextDisplay(content=f"### Aktivitas chat:\n{isi_f1}")
-            if icon_url:
-                container.add_item(discord.ui.Section(
-                    teks_f1,
-                    accessory=discord.ui.Thumbnail(media=icon_url)
-                ))
-            else:
-                container.add_item(teks_f1)
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            blok_kategori.append("### Aktivitas chat:\n" + "\n".join(poin_f1))
         
         # bagian 2: reaction & emoji
         poin_f2 = []
@@ -282,9 +293,7 @@ class StatistikHarian(commands.Cog):
             poin_f2.append(f"• 🟡 {self.data_stats['reaction_ditambahkan']} reaction ditambahkan")
         
         if poin_f2:
-            isi_f2 = "\n".join(poin_f2)
-            container.add_item(discord.ui.TextDisplay(content=f"### Reaction dan emoji:\n{isi_f2}"))
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            blok_kategori.append("### Reaction dan emoji:\n" + "\n".join(poin_f2))
         
         # bagian 3: keanggotaan
         poin_f3 = []
@@ -310,9 +319,7 @@ class StatistikHarian(commands.Cog):
             poin_f3.append(f"• 💎 {self.data_stats['member_boost_server']} member mem-boost server")
         
         if poin_f3:
-            isi_f3 = "\n".join(poin_f3)
-            container.add_item(discord.ui.TextDisplay(content=f"### Keanggotaan:\n{isi_f3}"))
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            blok_kategori.append("### Keanggotaan:\n" + "\n".join(poin_f3))
         
         # bagian 4: aktivitas voice
         poin_f4 = []
@@ -327,9 +334,7 @@ class StatistikHarian(commands.Cog):
             poin_f4.append(f"• 🖥️ {self.data_stats['vc_share_screen']} kali share screen di VC")
         
         if poin_f4:
-            isi_f4 = "\n".join(poin_f4)
-            container.add_item(discord.ui.TextDisplay(content=f"### Aktivitas voice:\n{isi_f4}"))
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            blok_kategori.append("### Aktivitas voice:\n" + "\n".join(poin_f4))
         
         # bagian 5: aktivitas server
         poin_f5 = []
@@ -371,12 +376,25 @@ class StatistikHarian(commands.Cog):
             poin_f5.append(f"• ❌ {self.data_stats['event_dibatalkan']} event server dibatalkan")
         
         if poin_f5:
-            isi_f5 = "\n".join(poin_f5)
-            container.add_item(discord.ui.TextDisplay(content=f"### Pengaturan server:\n{isi_f5}"))
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            blok_kategori.append("### Pengaturan server:\n" + "\n".join(poin_f5))
         
-        if len(container.children) <= 2:
+        if not blok_kategori:
             container.add_item(discord.ui.TextDisplay(content="Belum ada aktivitas yang tercatat untuk periode ini."))
+            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+        else:
+            if len(blok_kategori) > 3:
+                blok_kategori = blok_kategori[:2] + ["\n\n".join(blok_kategori[2:])]
+            
+            for idx, isi_blok in enumerate(blok_kategori):
+                teks_item = discord.ui.TextDisplay(content=isi_blok)
+                if idx == 0 and icon_url:
+                    container.add_item(discord.ui.Section(
+                        teks_item,
+                        accessory=discord.ui.Thumbnail(media=icon_url)
+                    ))
+                else:
+                    container.add_item(teks_item)
+                container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
         
         container.add_item(
             discord.ui.TextDisplay(
@@ -567,7 +585,7 @@ class StatistikHarian(commands.Cog):
     async def on_scheduled_event_delete(self, event:discord.ScheduledEvent):
         self._tambah_stat("event_dibatalkan")
     
-    def catat_durasi_vc(self, detik:int):
+    def catat_durasi_vc(self, detik: int):
         self.data_stats["vc_durasi_total"] += detik
         self.data_stats["vc_jumlah_sesi"] += 1
     
@@ -598,8 +616,13 @@ class StatistikHarian(commands.Cog):
     
     @tasks.loop(time=time(hour=0, minute=0, second=0, tzinfo=WIB))
     async def tugas_laporan_harian(self):
-        kemarin_str = (datetime.now(WIB) - timedelta(days=1)).strftime("%Y-%m-%d")
-        await self._proses_pergantian_hari(kemarin_str)
+        hari_ini = datetime.now(WIB).strftime("%Y-%m-%d")
+        target_tanggal = (
+            self.tanggal_aktif
+            if self.tanggal_aktif != hari_ini
+            else (datetime.now(WIB) - timedelta(days=1)).strftime("%Y-%m-%d")
+        )
+        await self._proses_pergantian_hari(target_tanggal)
     
     @tugas_laporan_harian.before_loop
     async def sebelum_tugas_laporan_harian(self):
@@ -608,7 +631,14 @@ class StatistikHarian(commands.Cog):
         
         if self._tanggal_laporan_tertunda is not None:
             await self._proses_pergantian_hari(self._tanggal_laporan_tertunda)
+    
+    @tugas_laporan_harian.error
+    async def error_tugas_laporan_harian(self, error:BaseException):
+        print(f"⚠️ [Daily Stats] Task laporan harian mengalami error: {error}. Me-restart task...", flush=True)
+        await asyncio.sleep(5)
+        if not self.tugas_laporan_harian.is_running():
+            self.tugas_laporan_harian.restart()
 
 
-async def setup(bot:commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(StatistikHarian(bot))

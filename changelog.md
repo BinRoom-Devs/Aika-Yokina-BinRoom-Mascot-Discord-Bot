@@ -5,6 +5,15 @@ Perubahan pada bot akan dicatat di file ini.
 Changelog ini mengikuti format [Keep a Changelog](https//keepachangelog.com/en/1.1.0/) dan projek ini mengadopsi sistem [pemversian semantik (*Semantic Versioning*)](https//semver.org/spec/v2.0.0.html).
 
 
+## v3.5.0 - 12 Nov 2026
+### Perubahan
+- Tampilan baru pada command `userinfo`.
+- Ditambahkan sistem halaman pada fitur leaderboard streak nimbrung (lebih tepatnya di command `streak lb`).
+
+### Perbaikan
+- Bugfix pada fitur daily stats.
+
+
 ## v3.4.1 - 27 Okt 2026
 ### Perbaikan
 - Bugfix di command help karena dia sebelumnya gabisa baca command yang pure slash.

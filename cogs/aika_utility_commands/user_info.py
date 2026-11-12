@@ -6,7 +6,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-#from PIL import Image, ImageDraw (baris 57)
 import config
 
 
@@ -174,16 +173,18 @@ class UserInfo(commands.Cog):
         if ctx.guild and isinstance(target, discord.User):
             target = ctx.guild.get_member(target.id) or target
         
-        if not hasattr(target, "avatar_decoration") or target.avatar_decoration is None:
+        # Ambil objek User penuh untuk mendapatkan avatar_decoration / accent_color jika belum ada di cache Member
+        full_user = target
+        if not hasattr(target, "avatar_decoration") or target.avatar_decoration is None or getattr(target, "accent_color", None) is None:
             try:
-                target = await self.bot.fetch_user(target.id)
+                full_user = await self.bot.fetch_user(target.id)
             except discord.HTTPException:
                 pass
         
         is_member = isinstance(target, discord.Member)
         app_emojis = await self.baca_application_emojis()
         
-        status_str = "__offline/invisible__"
+        status_str = "offline/invisible"
         status_emoji = app_emojis["offline"]
         
         if is_member:
@@ -198,68 +199,72 @@ class UserInfo(commands.Cog):
             
             if any(isinstance(act, discord.Streaming) for act in target.activities):
                 status_emoji = app_emojis["streaming"]
-                status_str = "__streaming__"
+                status_str = "streaming"
             elif target.mobile_status != discord.Status.offline and target.desktop_status == discord.Status.offline:
                 status_emoji = app_emojis["mobile"]
-                status_str = "__online di perangkat mobile__"
+                status_str = "online di perangkat mobile"
             elif target.status == discord.Status.dnd:
-                status_str = "dalam __mode jangan ganggu (DND)__"
+                status_str = "dalam mode jangan ganggu (DND)"
             elif target.status == discord.Status.idle:
-                status_str = "__idling__"
+                status_str = "idling"
         
-        accent = target.accent_color.value if getattr(target, 'accent_color', None) else config.pengaturan.warna_aika
+        accent = getattr(full_user, 'accent_color', None)
+        accent_val = accent.value if accent else config.pengaturan.warna_aika
         if is_member and target.top_role and target.top_role.color.value != 0:
-            accent = target.top_role.color.value
+            accent_val = target.top_role.color.value
         
-        container = discord.ui.Container(accent_color=accent)
+        # 1. Header
         header_1 = f"### {'👤' if not target.bot else '🤖'}  Informasi {'Pengguna' if not target.bot else 'Bot'} — {target.mention}"
-        container.add_item(discord.ui.TextDisplay(content=header_1))
-        container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
         
-        created_at = f"<t:{int(target.created_at.timestamp())}:R> (<t:{int(target.created_at.timestamp())}:F>)"
+        # 2. Bidang 1 (Profil Utama & Thumbnail)
+        nama_tampil = target.global_name or target.display_name
+        created_ts = int(target.created_at.timestamp())
+        bidang_1 = (
+            f"## {nama_tampil}\n"
+            f"{target.name}\n"
+            f"-# `{target.id}`  •  est. <t:{created_ts}:D>"
+        )
         
-        avatar_obj = target.display_avatar
-        avatar_url = avatar_obj.with_size(4096).url
-        
-        decoration = getattr(target, "avatar_decoration", None)
+        avatar_url = target.display_avatar.with_size(4096).url
+        decoration = getattr(target, "avatar_decoration", None) or getattr(full_user, "avatar_decoration", None)
         decoration_url = decoration.with_size(4096).url if decoration else None
         
-        container_sementara = discord.ui.Container(accent_color=accent)
-        container_sementara.add_item(discord.ui.TextDisplay(content=header_1))
-        container_sementara.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-        
-        bagian_1 = [
-            f"- **Username:** __{target.name}__",
-            f"- **Nama akun:** {target.global_name or 'Tidak ada'}",
-            f"- **ID:** `{target.id}`",
-            f"- **Dibuat:** {created_at}",
-            f"- **Bot:** {'Ya' if target.bot else 'Bukan'}"
-        ]
-        
-        badge_list = []
-        if target.public_flags.hypesquad_bravery:
-            badge_list.append(f"{app_emojis['hypesquad_bravery']} HypeSquad Bravery")
-        if target.public_flags.hypesquad_brilliance:
-            badge_list.append(f"{app_emojis['hypesquad_brilliance']} HypeSquad Brilliance")
-        if target.public_flags.hypesquad_balance:
-            badge_list.append(f"{app_emojis['hypesquad_balance']} HypeSquad Balance")
-        
-        for flag, value in target.public_flags:
-            if value and not flag.startswith("hypesquad"):
-                badge_list.append(f"🏅 {flag.replace('_', ' ').title()}")
-        
-        if badge_list:
-            bagian_1.append(f"- **Lencana publik:** {', '.join(badge_list)}")
-        
-        container_sementara.add_item(discord.ui.Section(
-            discord.ui.TextDisplay(content='\n'.join(bagian_1)),
-            accessory=discord.ui.Thumbnail(media=avatar_url)
-        ))
-        
-        container_sementara.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+        # 3. Status Kustom & Aktivitas, Bidang 2 (Info Server), dan Role
+        status_kustom_text = None
+        bidang_2_text = None
+        role_text = None
         
         if is_member:
-            joined_at = f"<t:{int(target.joined_at.timestamp())}:R> (<t:{int(target.joined_at.timestamp())}:F>)" if target.joined_at else "tidak diketahui"
+            # Cek Custom Status / Aktivitas
+            act_lines = []
+            for act in target.activities:
+                if isinstance(act, discord.CustomActivity):
+                    emoji = f"{act.emoji} " if act.emoji else ""
+                    teks = act.name if (act.name and act.name != "Custom Status") else ""
+                    if emoji or teks:
+                        act_lines.append(f"> {emoji}{teks}".strip())
+                elif act.type == discord.ActivityType.playing or isinstance(act, discord.Game):
+                    details = f" *({act.details})*" if getattr(act, 'details', None) else ""
+                    act_lines.append(f"- Bermain/membuka: **{act.name}**{details}")
+                elif isinstance(act, discord.Streaming):
+                    act_lines.append(f"- Streaming: [{act.name}]({act.url})")
+                elif isinstance(act, discord.Spotify):
+                    act_lines.append(f"- Mendengarkan Spotify: {act.title} — *{act.artist}*")
+                elif act.type == discord.ActivityType.listening:
+                    act_lines.append(f"- Mendengarkan: {act.name}")
+                elif act.type == discord.ActivityType.watching:
+                    act_lines.append(f"- Menonton: {act.name}")
+            
+            if act_lines:
+                status_kustom_text = "\n".join(act_lines)
+            
+            # Info bergabung ke server
+            if target.joined_at:
+                joined_ts = int(target.joined_at.timestamp())
+                joined_str = f"<t:{joined_ts}:R> (<t:{joined_ts}:D>)"
+            else:
+                joined_str = "tidak diketahui"
+                
             join_position = "tidak diketahui"
             if ctx.guild and target.joined_at:
                 sorted_members = sorted([m for m in ctx.guild.members if m.joined_at], key=lambda m: m.joined_at)
@@ -269,96 +274,73 @@ class UserInfo(commands.Cog):
                 except ValueError:
                     pass
             
-            bagian_guild = [
-                f"- **Nickname Server:** {target.nick or 'Tidak ada'}",
-                f"- **Bergabung ke Server:** {joined_at}",
-                f"- **Member keberapa bergabung:** {join_position}",
-                f"- **Role Tertinggi:** {target.top_role.mention if target.top_role else 'Tidak ada'}",
+            bidang_2_lines = [
+                f"- Bergabung ke server: {joined_str}",
+                f"- Member keberapa bergabung: {join_position}",
             ]
             
             if target.premium_since:
-                boosted_at = f"<t:{int(target.premium_since.timestamp())}:R>"
-                bagian_guild.append(f"- **Mulai Boost Server:** {boosted_at}")
+                boosted_ts = int(target.premium_since.timestamp())
+                bidang_2_lines.append(f"- Mulai Boost Server: <t:{boosted_ts}:R>")
             
-            if target.voice:
-                vc = target.voice.channel
-                vc_info = f"{vc.mention}"
+            if target.voice and target.voice.channel:
+                vc_info = f"{target.voice.channel.mention}"
                 if target.voice.self_mute or target.voice.mute: vc_info += " (Muted)"
                 if target.voice.self_deaf or target.voice.deaf: vc_info += " (Deafened)"
                 if target.voice.self_stream: vc_info += " (Live/Screen Share)"
-                bagian_guild.append(f"- **Sedang VC di:** {vc_info}")
+                bidang_2_lines.append(f"- Sedang VC di: {vc_info}")
+                
+            bidang_2_text = "\n".join(bidang_2_lines)
             
-            container_sementara.add_item(discord.ui.TextDisplay(content='\n'.join(bagian_guild)))
-            container_sementara.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-            
-            act_list = []
-            for act in target.activities:
-                if isinstance(act, discord.CustomActivity):
-                    emoji = f"{act.emoji} " if act.emoji else ""
-                    if not act.name or act.name == "Custom Status":
-                        status_kustom = f"**Status Kustom:**\n## {emoji}\n"
-                    else:
-                        status_kustom = f"**Status Kustom:**\n> {emoji} {act.name}"
-                    act_list.append(status_kustom)
-                    
-                elif act.type == discord.ActivityType.playing or isinstance(act, discord.Game):
-                    details = f" *({act.details})*" if getattr(act, 'details', None) else ""
-                    act_list.append(f"- **Bermain/membuka:** **{act.name}**{details}")
-                    
-                elif isinstance(act, discord.Streaming):
-                    act_list.append(f"- **Streaming:** [{act.name}]({act.url})")
-                    
-                elif isinstance(act, discord.Spotify):
-                    act_list.append(f"- **Mendengarkan Spotify:** {act.title} — *{act.artist}*")
-                    
-                elif act.type == discord.ActivityType.listening:
-                    act_list.append(f"- **Mendengarkan:** {act.name}")
-                    
-                elif act.type == discord.ActivityType.watching:
-                    act_list.append(f"- **Menonton:** {act.name}")
-            
-            if not act_list:
-                act_list.append("- **Aktivitas:** Tidak ada aktivitas aktif.")
-            
-            container_sementara.add_item(discord.ui.TextDisplay(content='\n'.join(act_list)))
-            container_sementara.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-            
+            # Role
             roles = [r.mention for r in reversed(target.roles) if not r.is_default()]
             total_roles = len(roles)
             if total_roles > 0:
-                role_text = f"- **Role ({total_roles}):** {', '.join(roles[:8])}"
+                daftar_role = ", ".join(roles[:8])
                 if total_roles > 8:
-                    role_text += f" *(dan {total_roles - 8} role lainnya)*"
+                    daftar_role += f" *(dan {total_roles - 8} role lainnya)*"
+                role_text = f"Role ({total_roles}):\n> {daftar_role}"
             else:
-                role_text = "- **Role:** Tidak memiliki role khusus."
-            container_sementara.add_item(discord.ui.TextDisplay(content=role_text))
-            container_sementara.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+                role_text = "Role (0):\n> Tidak memiliki role khusus."
+        
+        footer_base = f"-# {status_emoji}  {target.name} saat ini sedang {status_str}."
+        
+        def bangun_container(thumb_url: str, teks_footer: str) -> discord.ui.Container:
+            c = discord.ui.Container(accent_color=accent_val)
+            c.add_item(discord.ui.TextDisplay(content=header_1))
+            c.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
             
-            perms = target.guild_permissions
-            if perms.administrator:
-                perm_text = "- **Izin Kunci:** ⚠️ administrator (akses penuh server)"
-            else:
-                key_perms = []
-                if perms.manage_guild: key_perms.append("Kelola Server")
-                if perms.manage_roles: key_perms.append("Kelola Role")
-                if perms.manage_channels: key_perms.append("Kelola Saluran")
-                if perms.kick_members or perms.ban_members: key_perms.append("Kick/Ban")
-                if perms.moderate_members: key_perms.append("Timeout")
-                if perms.manage_messages: key_perms.append("Kelola Pesan")
+            c.add_item(discord.ui.Section(
+                discord.ui.TextDisplay(content=bidang_1),
+                accessory=discord.ui.Thumbnail(media=thumb_url)
+            ))
+            c.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            
+            if status_kustom_text:
+                c.add_item(discord.ui.TextDisplay(content=status_kustom_text))
+                c.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            
+            if is_member:
+                c.add_item(discord.ui.TextDisplay(content=bidang_2_text))
+                c.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
                 
-                perm_text = f"- **Izin Kunci:** {', '.join(key_perms)}" if key_perms else "- **Izin Kunci:** Anggota Biasa"
-            container_sementara.add_item(discord.ui.TextDisplay(content=perm_text))
-            container_sementara.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+                c.add_item(discord.ui.TextDisplay(content=role_text))
+                c.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+            
+            c.add_item(discord.ui.TextDisplay(content=teks_footer))
+            return c
         
-        footer = f"-# {status_emoji}  {target.name} saat ini sedang {status_str}."
-        container_sementara.add_item(discord.ui.TextDisplay(content=f"{footer}  •  Memuat ikon avatar beserta animasi frame..."))
-        
+        # Kirim tampilan awal sambil menggabungkan gambar avatar & frame
+        container_sementara = bangun_container(
+            avatar_url,
+            f"{footer_base}  •  Memuat ikon avatar beserta animasi frame..."
+        )
         view_sementara = discord.ui.LayoutView().add_item(container_sementara)
         pesan_terkirim = await ctx.reply(view=view_sementara, allowed_mentions=discord.AllowedMentions.none())
         
         avatar_bytes, frame_bytes = await asyncio.gather(
             self._unduh_bytes(avatar_url),
-            self._unduh_bytes(decoration_url)
+            self._unduh_bytes(decoration_url) if decoration_url else asyncio.sleep(0, result=None)
         )
         
         if avatar_bytes:
@@ -366,29 +348,8 @@ class UserInfo(commands.Cog):
                 self._gabung_avatar_frame_blocking, avatar_bytes, frame_bytes
             )
             file_lampiran = discord.File(io.BytesIO(img_bytes), filename=filename)
-            thumbnail_target = f"attachment://{filename}"
             
-            container_final = discord.ui.Container(accent_color=accent)
-            container_final.add_item(discord.ui.TextDisplay(content=header_1))
-            container_final.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-            container_final.add_item(discord.ui.Section(
-                discord.ui.TextDisplay(content='\n'.join(bagian_1)),
-                accessory=discord.ui.Thumbnail(media=thumbnail_target)
-            ))
-            container_final.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-            
-            if is_member:
-                container_final.add_item(discord.ui.TextDisplay(content='\n'.join(bagian_guild)))
-                container_final.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-                container_final.add_item(discord.ui.TextDisplay(content='\n'.join(act_list)))
-                container_final.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-                container_final.add_item(discord.ui.TextDisplay(content=role_text))
-                container_final.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-                container_final.add_item(discord.ui.TextDisplay(content=perm_text))
-                container_final.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-            
-            container_final.add_item(discord.ui.TextDisplay(content=footer))
-            
+            container_final = bangun_container(f"attachment://{filename}", footer_base)
             view_final = discord.ui.LayoutView().add_item(container_final)
             
             try:
