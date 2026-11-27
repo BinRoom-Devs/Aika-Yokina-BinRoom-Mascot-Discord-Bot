@@ -412,6 +412,9 @@ class StatistikHarian(commands.Cog):
         if not message.guild or message.author.bot:
             return
         
+        #if message.channel.id in config.pengaturan.id_channel_pengecualian_streak_nimbrung:
+        #    return
+
         await self._pastikan_hari_aktif()
         
         self.data_stats["pesan_dikirim"] += 1

@@ -155,6 +155,9 @@ class MemberStreak(commands.Cog):
         if message.author.bot or not message.guild:
             return
         
+        if message.channel.id in config.pengaturan.id_channel_pengecualian_streak_nimbrung:
+            return
+
         hasil = await proses_streak_harian(message.author.id)
         status = hasil.get("status")
         

@@ -162,7 +162,7 @@ class AIPersona(commands.Cog):
         
         prompt_sistem = infokan_instruksi_sistem(self, adalah_admin, konteks_waktu, penalaran_nyala=penalaran_nyala)
         
-        batas_konteks_aktif = 20
+        batas_konteks_aktif = min(8 + len(chat) // 4, 20)
         konteks_final = [
             {
                 "role": m["role"],

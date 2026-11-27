@@ -75,7 +75,11 @@ class Pengaturan(BaseSettings):
         alias="CHANNEL_RANJAU",
         description="ID channel untuk honeypot/ranjau"
     )
-    
+    id_channel_pengecualian_streak_nimbrung: list[int] = Field(
+        default=[904973095406821376],
+        alias="CHANNEL_PENGECUALIAN_STREAK_NIMBRUNG",
+        description="ID channel yang dikecualikan dari streak nimbrung"
+    )
     
     # leaderboard GD
     hash_gjp2_bot: str = Field(

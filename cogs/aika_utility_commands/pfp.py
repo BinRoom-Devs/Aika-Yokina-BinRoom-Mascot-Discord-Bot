@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import io
 import logging
+import re
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 
 import aiohttp
 import discord
+from discord import app_commands
 from discord.ext import commands
+from PIL import Image, ImageChops, ImageDraw
 
-#from PIL import Image (baris 81)
 from config import pengaturan
 
 log = logging.getLogger(__name__)
@@ -18,6 +22,20 @@ log = logging.getLogger(__name__)
 UKURAN_MAKS = 15 * 1024 * 1024
 CACHE_TTL = 3600
 CACHE_MAKS = 256
+
+# Gabungan avatar + frame: kanvas hasil cuma 256px, jadi sumber gambar tidak
+# perlu diunduh 4096px (4096px hanya dipakai untuk link & statistik).
+KANVAS = 256
+UKURAN_AVATAR = int(KANVAS * 0.78)
+OFFSET_AVATAR = (KANVAS - UKURAN_AVATAR) // 2
+UNDUH_GABUNG = 512
+
+# Kerja Pillow dijalankan di pool sendiri supaya tidak menghabiskan default
+# executor (dipakai juga oleh DNS aiohttp & bagian lain bot).
+MAKS_WORKER = 3
+
+_POLA_FRAME = re.compile(r"(?:^|\s)--frame(?=\s|$)", re.IGNORECASE)
+_LUT_TRANSPARAN = [255 if v < 128 else 0 for v in range(256)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,8 +47,29 @@ class InfoAset:
     frame: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class HasilGabung:
+    label: str
+    data: bytes
+    nama_file: str
+    info: InfoAset
+
+
 def _info_gagal() -> InfoAset:
-    return InfoAset(warna=pengaturan.warna_aika)
+    return InfoAset(warna=pengaturan.warna_merah)
+
+
+def _warna_dominan(img:Image.Image) -> int:
+    kecil = img.resize((64, 64), Image.Resampling.NEAREST).convert("RGB")
+    r, g, b = kecil.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+    return (r << 16) | (g << 8) | b
+
+
+@functools.cache
+def _mask_bulat() -> Image.Image:
+    mask = Image.new("L", (UKURAN_AVATAR, UKURAN_AVATAR), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, UKURAN_AVATAR, UKURAN_AVATAR), fill=255)
+    return mask
 
 
 def _detail_aset(info:InfoAset, tipe:str) -> list[str]:
@@ -48,20 +87,88 @@ def _detail_aset(info:InfoAset, tipe:str) -> list[str]:
     return bagian
 
 
+def _buat_footer_aset(
+    tipe: str,
+    utama: discord.Asset | None,
+    link_u: str | None,
+    link_s: str | None,
+    info_u: InfoAset | None,
+    info_s: InfoAset | None,
+) -> str:
+    
+    if info_u and info_s:
+        kiri, kanan = ("Atas", "Bawah") if tipe == "banner" else ("Kiri", "Kanan")
+        return (
+            f"-# {kiri}: global ({', '.join(_detail_aset(info_u, tipe))})"
+            f"  ·  {kanan}: server ({', '.join(_detail_aset(info_s, tipe))})"
+        )
+    if info_s:
+        return f"-# Server: {', '.join(_detail_aset(info_s, tipe))}"
+    
+    bagian = [f"[Link Utama]({link_u})", *_detail_aset(info_u, tipe)]
+    key = getattr(utama, "key", None)
+    if key and (tipe == "avatar" or (info_u and info_u.lebar > 500)):
+        bagian.append(f"`{key}`")
+    return "-# " + "  ·  ".join(bagian)
+
+
+def _pemisah() -> discord.ui.Separator:
+    return discord.ui.Separator(spacing=discord.SeparatorSpacing.small)
+
+
 def _container_pesan(judul:str, isi:str, warna:int|None=None) -> discord.ui.Container:
-    container = discord.ui.Container(accent_color=warna) \
-        if warna is not None else discord.ui.Container()
+    container = (
+        discord.ui.Container(accent_color=warna)
+        if warna is not None
+        else discord.ui.Container()
+    )
     container.add_item(discord.ui.TextDisplay(content=judul))
-    container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
+    container.add_item(_pemisah())
     container.add_item(discord.ui.TextDisplay(content=isi))
     return container
 
 
+def _warna_aksen(
+    link_u: str | None,
+    link_s: str | None,
+    info_u: InfoAset | None,
+    info_s: InfoAset | None,
+) -> int | None:
+    """Dua gambar berdampingan: tanpa aksen. Satu gambar: warna dominannya."""
+    
+    if link_u and link_s:
+        return None
+    info = info_u or info_s
+    return info.warna if info else None
+
+
+def _kartu_aset(
+    judul: str,
+    galeri: list[discord.ui.MediaGallery],
+    footer: str,
+    warna: int | None = None,
+    catatan: str | None = None,
+) -> discord.ui.Container:
+    """Susunan kartu yang sama untuk semua mode: judul, [catatan], galeri, footer."""
+    
+    kartu = discord.ui.Container(accent_color=warna)
+    kartu.add_item(discord.ui.TextDisplay(content=judul))
+    kartu.add_item(_pemisah())
+    if catatan:
+        kartu.add_item(discord.ui.TextDisplay(content=catatan))
+    for g in galeri:
+        kartu.add_item(g)
+    kartu.add_item(_pemisah())
+    kartu.add_item(discord.ui.TextDisplay(content=footer))
+    return kartu
+
+
 class PFP(commands.Cog):
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot:commands.Bot):
         self.bot = bot
         self._session: aiohttp.ClientSession | None = None
         self._cache: dict[str, tuple[float, InfoAset]] = {}
+        self._pool = ThreadPoolExecutor(max_workers=MAKS_WORKER, thread_name_prefix="pfp")
     
     @property
     def session(self) -> aiohttp.ClientSession:
@@ -70,52 +177,147 @@ class PFP(commands.Cog):
         return self._session
     
     async def cog_unload(self):
+        self._pool.shutdown(wait=False, cancel_futures=True)
         if self._session and not self._session.closed:
             await self._session.close()
+    
+    def _di_pool(self, fn, *args) -> asyncio.Future:
+        return asyncio.get_running_loop().run_in_executor(self._pool, fn, *args)
     
     # ------------------------------------------------------------------
     # Pemrosesan gambar
     # ------------------------------------------------------------------
     @staticmethod
-    def _proses(data: bytes) -> InfoAset:
-        from PIL import Image
-        
+    def _proses(data:bytes) -> InfoAset:
         try:
             with Image.open(io.BytesIO(data)) as img:
                 lebar, tinggi = img.size
                 frame = getattr(img, "n_frames", 1)
-                
-                try:
-                    resample_nearest = Image.Resampling.NEAREST
-                    resample_box = Image.Resampling.BOX
-                except AttributeError:
-                    resample_nearest = Image.NEAREST
-                    resample_box = Image.BOX
-                
-                kecil = img.resize((64, 64), resample_nearest).convert("RGB")
-                r, g, b = kecil.resize((1, 1), resample_box).getpixel((0, 0))
-                
-                return InfoAset((r << 16) | (g << 8) | b, lebar, tinggi, frame > 1, frame)
+                return InfoAset(_warna_dominan(img), lebar, tinggi, frame > 1, frame)
             
         except (Image.UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
             return _info_gagal()
     
-    async def _unduh_dan_proses(self, url:str) -> InfoAset:
+    @staticmethod
+    def _gabung_avatar_frame_blocking(
+        avatar_bytes: bytes,
+        frame_bytes: bytes,
+        nama_dasar: str = "avatar_frame",
+    ) -> tuple[bytes, str, InfoAset] | None:
+        """Gabungkan avatar (dipotong bulat) + frame. None kalau gagal."""
+        
+        mask = _mask_bulat()
+        lanczos, bilinear = Image.Resampling.LANCZOS, Image.Resampling.BILINEAR
+        
+        def lapisan_avatar(img:Image.Image, resample) -> Image.Image:
+            lapisan = img.convert("RGBA").resize((UKURAN_AVATAR, UKURAN_AVATAR), resample)
+            lapisan.putalpha(ImageChops.multiply(lapisan.getchannel("A"), mask))
+            return lapisan
+        
+        def kanvas_dari(lapisan:Image.Image) -> Image.Image:
+            kanvas = Image.new("RGBA", (KANVAS, KANVAS), (0, 0, 0, 0))
+            kanvas.alpha_composite(lapisan, (OFFSET_AVATAR, OFFSET_AVATAR))
+            return kanvas
+        
+        def lapisan_frame(img:Image.Image, resample) -> Image.Image:
+            return img.convert("RGBA").resize((KANVAS, KANVAS), resample)
+        
         try:
-            async with self.session.get(url) as respon:
-                if respon.status != 200:
-                    return _info_gagal()
-                if respon.content_length and respon.content_length > UKURAN_MAKS:
-                    return _info_gagal()
-                data = await respon.read()
-            if len(data) > UKURAN_MAKS:
-                return _info_gagal()
-            return await asyncio.to_thread(self._proses, data)
-        except (TimeoutError, aiohttp.ClientError) as e:
-            log.warning("Foto profil: gagal memproses gambar (%s)", e)
-            return _info_gagal()
+            with (
+                Image.open(io.BytesIO(avatar_bytes)) as avatar_img,
+                Image.open(io.BytesIO(frame_bytes)) as frame_img,
+            ):
+                n_avatar = getattr(avatar_img, "n_frames", 1)
+                n_frame = getattr(frame_img, "n_frames", 1)
+                total = max(n_avatar, n_frame)
+                durasi = max(avatar_img.info.get("duration", 40), frame_img.info.get("duration", 40))
+                warna = _warna_dominan(avatar_img)
+                
+                # Lapisan yang tidak beranimasi cukup diproses SEKALI (dulu: di tiap frame).
+                dasar_statis = (
+                    kanvas_dari(lapisan_avatar(avatar_img, lanczos)) if n_avatar == 1 else None
+                )
+                frame_statis = lapisan_frame(frame_img, lanczos) if n_frame == 1 else None
+                
+                def susun(i: int) -> Image.Image:
+                    if dasar_statis is not None:
+                        kanvas = dasar_statis.copy()
+                    else:
+                        avatar_img.seek(i % n_avatar)
+                        kanvas = kanvas_dari(lapisan_avatar(avatar_img, bilinear))
+                    
+                    if frame_statis is not None:
+                        lapisan = frame_statis
+                    else:
+                        frame_img.seek(i % n_frame)
+                        lapisan = lapisan_frame(frame_img, bilinear)
+                    
+                    kanvas.alpha_composite(lapisan)
+                    return kanvas
+                
+                keluar = io.BytesIO()
+                if total == 1:
+                    susun(0).save(keluar, format="PNG")
+                    ekstensi = "png"
+                else:
+                    frames = []
+                    for i in range(total):
+                        kanvas = susun(i)
+                        p_frame = kanvas.convert("P", palette=Image.Palette.ADAPTIVE, colors=255)
+                        p_frame.paste(255, kanvas.getchannel("A").point(_LUT_TRANSPARAN))
+                        frames.append(p_frame)
+                    frames[0].save(
+                        keluar,
+                        format="GIF",
+                        save_all=True,
+                        append_images=frames[1:],
+                        duration=durasi,
+                        loop=0,
+                        transparency=255,
+                        disposal=2,
+                    )
+                    ekstensi = "gif"
+            
+            data = keluar.getvalue()
+            # Dibaca ulang dari hasil simpan supaya jumlah frame akurat
+            # (Pillow menggabung frame GIF yang identik berurutan).
+            info = PFP._proses(data)
+            if not info.lebar:
+                return None
+            # Warna aksen dari avatar, bukan dari kanvas (sudut transparan = hitam).
+            return data, f"{nama_dasar}.{ekstensi}", replace(info, warna=warna)
+        
+        except Exception:
+            log.warning("Foto profil: gagal menggabungkan avatar + frame", exc_info=True)
+            return None
     
-    async def info_aset(self, url:str|None) -> InfoAset | None:
+    async def _unduh_bytes(self, url:str) -> bytes|None:
+        try:
+            async with self.session.get(url) as resp:
+                if resp.status != 200:
+                    log.debug("Foto profil: HTTP %s untuk %s", resp.status, url)
+                    return None
+                if resp.content_length and resp.content_length > UKURAN_MAKS:
+                    return None
+                
+                # Dibaca per potongan: berhenti begitu lewat batas, walau tanpa Content-Length.
+                buf = bytearray()
+                async for potongan in resp.content.iter_chunked(64 * 1024):
+                    buf += potongan
+                    if len(buf) > UKURAN_MAKS:
+                        return None
+                return bytes(buf)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            log.warning("Foto profil: gagal mengunduh %s (%s)", url, e)
+        return None
+    
+    async def _unduh_dan_proses(self, url:str) -> InfoAset:
+        data = await self._unduh_bytes(url)
+        if not data:
+            return _info_gagal()
+        return await self._di_pool(self._proses, data)
+    
+    async def info_aset(self, url:str|None) -> InfoAset|None:
         if not url:
             return None
         
@@ -134,12 +336,92 @@ class PFP(commands.Cog):
     # ------------------------------------------------------------------
     # Pembuat tampilan
     # ------------------------------------------------------------------
+    async def _buat_gabungan(
+        self,
+        user: discord.User,
+        utama: discord.Asset | None,
+        server: discord.Asset | None,
+        decoration: discord.Asset,
+        link_u: str | None,
+        link_s: str | None,
+        jenis_label: str,
+    ) -> tuple[discord.ui.Container, list[discord.File]] | None:
+        """Avatar + frame (1 atau 2 avatar berdampingan). None kalau gagal."""
+        
+        sumber = [
+            (label, aset, nama)
+            for label, aset, nama in (
+                ("global", utama, "avatar_global_frame"),
+                ("server", server, "avatar_server_frame"),
+            )
+            if aset is not None
+        ]
+        
+        # Semua unduhan paralel, sekali per aset, ukuran secukupnya.
+        frame_bytes, *avatar_bytes = await asyncio.gather(
+            self._unduh_bytes(decoration.with_size(UNDUH_GABUNG).url),
+            *(self._unduh_bytes(aset.with_size(UNDUH_GABUNG).url) for _, aset, _ in sumber),
+        )
+        if not frame_bytes:
+            return None
+        
+        pekerjaan = [
+            (label, nama, raw)
+            for (label, _, nama), raw in zip(sumber, avatar_bytes)
+            if raw
+        ]
+        mentah = await asyncio.gather(
+            *(
+                self._di_pool(self._gabung_avatar_frame_blocking, raw, frame_bytes, nama)
+                for _, nama, raw in pekerjaan
+            )
+        )
+        hasil = [
+            HasilGabung(label, *res)
+            for (label, _, _), res in zip(pekerjaan, mentah)
+            if res
+        ]
+        if not hasil:
+            return None
+        
+        link_frame = decoration.with_size(4096).url
+        if len(hasil) > 1:
+            kiri, kanan = hasil
+            footer = (
+                f"-# Kiri: {kiri.label} ({', '.join(_detail_aset(kiri.info, 'avatar'))})"
+                f"  ·  Kanan: {kanan.label} ({', '.join(_detail_aset(kanan.info, 'avatar'))})"
+                f"  ·  [Frame]({link_frame})"
+            )
+            warna = None
+        else:
+            satu = hasil[0]
+            sumber_link = link_s if satu.label == "server" else link_u
+            footer = "-# " + "  ·  ".join(
+                [
+                    f"[{satu.label.capitalize()}]({sumber_link})",
+                    f"[Frame]({link_frame})",
+                    *_detail_aset(satu.info, "avatar"),
+                ]
+            )
+            warna = satu.info.warna if satu.info.lebar else None
+        
+        galeri = discord.ui.MediaGallery(
+            *(discord.MediaGalleryItem(f"attachment://{h.nama_file}") for h in hasil)
+        )
+        container = _kartu_aset(
+            f"## {jenis_label} + Frame si {user.mention}", [galeri], footer, warna
+        )
+        files = [discord.File(io.BytesIO(h.data), filename=h.nama_file) for h in hasil]
+        return container, files
+    
     async def buat_container(
         self,
         user: discord.User,
         member: discord.Member | None,
         tipe: str,
-    ) -> discord.ui.Container:
+        pakai_frame: bool = False,
+    ) -> tuple[discord.ui.Container, list[discord.File]]:
+        
         if tipe == "avatar":
             utama = user.avatar or user.default_avatar
             server = member.guild_avatar if member else None
@@ -153,56 +435,58 @@ class PFP(commands.Cog):
             accent = getattr(user, "accent_color", None)
             if accent:
                 hex_str = f"#{accent.value:06X}"
-                return _container_pesan(
-                    "## Banner Tidak Ada",
-                    f"{user.mention} tidak punya gambar banner, tetapi menggunakan warna solid **{hex_str}**.",
-                    warna=accent.value,
+                return (
+                    _container_pesan(
+                        "## Banner Tidak Ada",
+                        f"{user.mention} tidak punya gambar banner, tetapi menggunakan warna solid **{hex_str}**.",
+                        warna=accent.value,
+                    ),
+                    [],
                 )
-            return _container_pesan(
-                "## Banner Tidak Ada",
-                f"{user.mention} tidak memiliki banner custom maupun warna aksen.",
+            return (
+                _container_pesan(
+                    "## Banner Tidak Ada",
+                    f"{user.mention} tidak memiliki banner custom maupun warna aksen.",
+                ),
+                [],
             )
         
         link_u = utama.with_size(4096).url if utama is not None else None
         link_s = server.with_size(4096).url if server is not None else None
         
+        # Mode gabungan avatar + avatar decoration. Dicek SEBELUM statistik gambar:
+        # kalau berhasil, statistik 4096px tidak pernah dibutuhkan (dulu tetap diunduh).
+        catatan = None
+        if tipe == "avatar" and pakai_frame:
+            decoration = getattr(user, "avatar_decoration", None) or (
+                getattr(member, "avatar_decoration", None) if member else None
+            )
+            if decoration:
+                gabungan = await self._buat_gabungan(
+                    user, utama, server, decoration, link_u, link_s, jenis_label
+                )
+                if gabungan:
+                    return gabungan
+                catatan = f"-# Gagal menggabungkan frame avatar {user.mention}, menampilkan foto profil biasa."
+            else:
+                catatan = f"-# {user.mention} tidak sedang memakai frame/dekorasi avatar, menampilkan foto profil biasa."
+        
         info_u, info_s = await asyncio.gather(self.info_aset(link_u), self.info_aset(link_s))
-        
-        if link_u and link_s:
-            container = discord.ui.Container()
-        else:
-            warna_info = info_u or info_s
-            container = discord.ui.Container(accent_color=warna_info.warna if warna_info else None)
-        
-        container.add_item(discord.ui.TextDisplay(content=f"## {jenis_label} si {user.mention}"))
-        container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
         
         items = [discord.MediaGalleryItem(link) for link in (link_u, link_s) if link]
         if tipe == "banner" and len(items) > 1:
-            for item in items:
-                container.add_item(discord.ui.MediaGallery(item))
+            galeri = [discord.ui.MediaGallery(item) for item in items]
         else:
-            container.add_item(discord.ui.MediaGallery(*items))
+            galeri = [discord.ui.MediaGallery(*items)]
         
-        container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.small))
-        
-        if info_u and info_s:
-            kiri, kanan = ("Atas", "Bawah") if tipe == "banner" else ("Kiri", "Kanan")
-            footer = (
-                f"-# {kiri}: global ({', '.join(_detail_aset(info_u, tipe))})"
-                f"  ·  {kanan}: server ({', '.join(_detail_aset(info_s, tipe))})"
-            )
-        elif info_s:
-            footer = f"-# Server: {', '.join(_detail_aset(info_s, tipe))}"
-        else:
-            bagian = [f"[Link Utama]({link_u})", *_detail_aset(info_u, tipe)]
-            key = getattr(utama, "key", None)
-            if key and (tipe == "avatar" or info_u.lebar > 500):
-                bagian.append(f"`{key}`")
-            footer = "-# " + "  ·  ".join(bagian)
-        
-        container.add_item(discord.ui.TextDisplay(content=footer))
-        return container
+        container = _kartu_aset(
+            f"## {jenis_label} si {user.mention}",
+            galeri,
+            _buat_footer_aset(tipe, utama, link_u, link_s, info_u, info_s),
+            warna=_warna_aksen(link_u, link_s, info_u, info_s),
+            catatan=catatan,
+        )
+        return container, []
     
     # ------------------------------------------------------------------
     # Helper command
@@ -212,16 +496,25 @@ class PFP(commands.Cog):
         target: discord.Member | discord.User | None,
         ctx: commands.Context,
         perlu_banner: bool,
+        perlu_frame: bool = False,
     ) -> tuple[discord.User, discord.Member | None]:
+        
         target_obj = target or ctx.author
-        member_obj = target_obj if isinstance(target_obj, discord.Member) else None
+        member_obj = (
+            target_obj
+            if isinstance(target_obj, discord.Member)
+            else (ctx.guild.get_member(target_obj.id) if ctx.guild else None)
+        )
         
         if isinstance(target_obj, discord.User):
             user_obj = target_obj
         else:
             user_obj = getattr(target_obj, "_user", target_obj)
         
-        if perlu_banner and getattr(user_obj, "banner", None) is None:
+        butuh_fetch = (perlu_banner and getattr(user_obj, "banner", None) is None) or (
+            perlu_frame and getattr(user_obj, "avatar_decoration", None) is None
+        )
+        if butuh_fetch:
             try:
                 user_obj = await self.bot.fetch_user(target_obj.id)
             except discord.HTTPException:
@@ -229,22 +522,69 @@ class PFP(commands.Cog):
         
         return user_obj, member_obj
     
+    async def _jalankan_kirim(
+        self,
+        ctx: commands.Context,
+        target: discord.Member | discord.User | None,
+        tipe: str,
+        pakai_frame: bool = False,
+    ):
+        user_obj, member_obj = await self._putuskan_user_dan_member(
+            target,
+            ctx,
+            perlu_banner=(tipe == "banner"),
+            perlu_frame=(tipe == "avatar" and pakai_frame),
+        )
+        container, lampiran_files = await self.buat_container(
+            user_obj, member_obj, tipe, pakai_frame=pakai_frame
+        )
+        
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(container)
+        
+        if lampiran_files:
+            await ctx.reply(
+                files=lampiran_files,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await ctx.reply(view=view, allowed_mentions=discord.AllowedMentions.none())
+    
     async def _kirim(
         self,
         ctx: commands.Context,
         target: discord.Member | discord.User | None,
         tipe: str,
+        pakai_frame: bool = False,
     ):
-        await ctx.defer()
+        if ctx.interaction is not None:
+            await ctx.defer()
+            await self._jalankan_kirim(ctx, target, tipe, pakai_frame=pakai_frame)
+        else:
+            async with ctx.typing():
+                await self._jalankan_kirim(ctx, target, tipe, pakai_frame=pakai_frame)
+    
+    async def _urai_argumen_prefix(
+        self, ctx: commands.Context, raw_args: str | None
+    ) -> tuple[discord.Member | discord.User | None, bool]:
         
-        user_obj, member_obj = await self._putuskan_user_dan_member(
-            target, ctx, perlu_banner=(tipe == "banner")
-        )
-        container = await self.buat_container(user_obj, member_obj, tipe)
+        if not raw_args or not raw_args.strip():
+            return None, False
         
-        view = discord.ui.LayoutView(timeout=None)
-        view.add_item(container)
-        await ctx.reply(view=view, allowed_mentions=discord.AllowedMentions.none())
+        teks = raw_args.strip()
+        pakai_frame = bool(_POLA_FRAME.search(teks))
+        sisa = _POLA_FRAME.sub(" ", teks).strip()
+        
+        if not sisa:
+            return None, pakai_frame
+        
+        try:
+            user_atau_member = await commands.MemberConverter().convert(ctx, sisa)
+        except commands.MemberNotFound:
+            user_atau_member = await commands.UserConverter().convert(ctx, sisa)
+        
+        return user_atau_member, pakai_frame
     
     # ------------------------------------------------------------------
     # Command
@@ -254,17 +594,41 @@ class PFP(commands.Cog):
         description="Nampilin foto profil orang.",
         aliases=["pfp", "pp", "icon"],
     )
-    @discord.app_commands.describe(member="Member atau user yang mau diliat foto profilnya (opsional)")
-    async def avatar(self, ctx:commands.Context, member:discord.Member|discord.User=None):
-        await self._kirim(ctx, member, "avatar")
+    @app_commands.describe(
+        member="Member atau user yang mau diliat foto profilnya (opsional)",
+        frame="Gabungkan dengan frame/dekorasi avatar jika ada",
+    )
+    @app_commands.choices(
+        frame=[app_commands.Choice(name="True", value="true")]
+    )
+    async def avatar(
+        self,
+        ctx: commands.Context,
+        member: discord.Member | discord.User | None = None,
+        frame: app_commands.Choice[str] | None = None,
+        *,
+        extra_args: str | None = None,
+    ):
+        if ctx.interaction is None:
+            if member is not None:
+                # Sudah dikonversi discord.py: jangan diresolusi ulang lewat ID
+                # (untuk user di luar server itu bisa memicu 2-3 panggilan API).
+                target_resolved = member
+                pakai_frame = bool(_POLA_FRAME.search(extra_args or ""))
+            else:
+                target_resolved, pakai_frame = await self._urai_argumen_prefix(ctx, extra_args)
+            await self._kirim(ctx, target_resolved, "avatar", pakai_frame=pakai_frame)
+        else:
+            pakai_frame = frame is not None and frame.value == "true"
+            await self._kirim(ctx, member, "avatar", pakai_frame=pakai_frame)
     
     @commands.hybrid_command(
         name="banner",
         description="Nampilin foto sampul/banner profil orang.",
         aliases=["bn"],
     )
-    @discord.app_commands.describe(member="Member atau user yang mau diliat bannernya (opsional)")
-    async def banner(self, ctx:commands.Context, member:discord.Member|discord.User=None):
+    @app_commands.describe(member="Member atau user yang mau diliat bannernya (opsional)")
+    async def banner(self, ctx: commands.Context, member: discord.Member | discord.User = None):
         await self._kirim(ctx, member, "banner")
     
     # ------------------------------------------------------------------
