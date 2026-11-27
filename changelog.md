@@ -5,6 +5,11 @@ Perubahan pada bot akan dicatat di file ini.
 Changelog ini mengikuti format [Keep a Changelog](https//keepachangelog.com/en/1.1.0/) dan projek ini mengadopsi sistem [pemversian semantik (*Semantic Versioning*)](https//semver.org/spec/v2.0.0.html).
 
 
+## v3.5.1 - 27 Nov 2026
+### Perubahan
+- Perubahan pada instruksi AI chatbot pada `persona.py` supaya Aika nya gak terlalu judes dan lebih akurat ke sifat aslinya sesuai canon, sekaligus supaya AI-nya gak ngira kalau dirinya sendiri itu AI dan lebih ke manusia.
+
+
 ## v3.5.0 - 12 Nov 2026
 ### Perubahan
 - Tampilan baru pada command `userinfo`.
