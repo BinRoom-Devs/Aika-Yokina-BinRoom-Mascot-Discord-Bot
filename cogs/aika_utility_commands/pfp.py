@@ -38,6 +38,31 @@ _POLA_FRAME = re.compile(r"(?:^|\s)--frame(?=\s|$)", re.IGNORECASE)
 _LUT_TRANSPARAN = [255 if v < 128 else 0 for v in range(256)]
 
 
+def _url_dekorasi(aset_atau_url: discord.Asset | str | None, ukuran: int) -> str | None:
+    if aset_atau_url is None:
+        return None
+    if isinstance(aset_atau_url, discord.Asset):
+        return aset_atau_url.with_size(ukuran).url
+    # aset_atau_url berupa hash aset dari avatar_decoration_data (mis. "a_6283377a...")
+    return (
+        f"https://cdn.discordapp.com/avatar-decoration-presets/{aset_atau_url}.png"
+        f"?size={ukuran}&passthrough=true"
+    )
+
+
+def _ekstrak_aset_dekorasi(
+    raw_payload: object, fallback_asset: discord.Asset | None = None
+) -> discord.Asset | str | None:
+    
+    if isinstance(raw_payload, dict):
+        deco_data = raw_payload.get("avatar_decoration_data")
+        if isinstance(deco_data, dict):
+            asset = deco_data.get("asset")
+            if isinstance(asset, str) and asset:
+                return asset
+    return fallback_asset
+
+
 @dataclass(frozen=True, slots=True)
 class InfoAset:
     warna: int
@@ -53,6 +78,7 @@ class HasilGabung:
     data: bytes
     nama_file: str
     info: InfoAset
+    link_frame: str
 
 
 def _info_gagal() -> InfoAset:
@@ -194,7 +220,7 @@ class PFP(commands.Cog):
                 lebar, tinggi = img.size
                 frame = getattr(img, "n_frames", 1)
                 return InfoAset(_warna_dominan(img), lebar, tinggi, frame > 1, frame)
-            
+        
         except (Image.UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
             return _info_gagal()
     
@@ -230,7 +256,10 @@ class PFP(commands.Cog):
                 n_avatar = getattr(avatar_img, "n_frames", 1)
                 n_frame = getattr(frame_img, "n_frames", 1)
                 total = max(n_avatar, n_frame)
-                durasi = max(avatar_img.info.get("duration", 40), frame_img.info.get("duration", 40))
+                durasi = max(
+                    avatar_img.info.get("duration", 40),
+                    frame_img.info.get("duration", 40),
+                )
                 warna = _warna_dominan(avatar_img)
                 
                 # Lapisan yang tidak beranimasi cukup diproses SEKALI (dulu: di tiap frame).
@@ -286,12 +315,12 @@ class PFP(commands.Cog):
                 return None
             # Warna aksen dari avatar, bukan dari kanvas (sudut transparan = hitam).
             return data, f"{nama_dasar}.{ekstensi}", replace(info, warna=warna)
-        
+            
         except Exception:
             log.warning("Foto profil: gagal menggabungkan avatar + frame", exc_info=True)
             return None
     
-    async def _unduh_bytes(self, url:str) -> bytes|None:
+    async def _unduh_bytes(self, url:str) -> bytes | None:
         try:
             async with self.session.get(url) as resp:
                 if resp.status != 200:
@@ -317,7 +346,7 @@ class PFP(commands.Cog):
             return _info_gagal()
         return await self._di_pool(self._proses, data)
     
-    async def info_aset(self, url:str|None) -> InfoAset|None:
+    async def info_aset(self, url: str|None) -> InfoAset | None:
         if not url:
             return None
         
@@ -333,6 +362,23 @@ class PFP(commands.Cog):
             self._cache[url] = (time.monotonic() + CACHE_TTL, info)
         return info
     
+    async def _ambil_dekorasi_mentah(
+        self, guild: discord.Guild | None, user_id: int
+    ) -> tuple[object, object]:
+        """Ambil payload mentah user & member untuk membaca avatar_decoration_data."""
+        
+        coros = [self.bot.http.get_user(user_id)]
+        if guild is not None:
+            coros.append(self.bot.http.get_member(guild.id, user_id))
+        else:
+            coros.append(asyncio.sleep(0, result=None))
+        
+        raw_user, raw_member = await asyncio.gather(*coros, return_exceptions=True)
+        return (
+            None if isinstance(raw_user, BaseException) else raw_user,
+            None if isinstance(raw_member, BaseException) else raw_member,
+        )
+    
     # ------------------------------------------------------------------
     # Pembuat tampilan
     # ------------------------------------------------------------------
@@ -341,56 +387,74 @@ class PFP(commands.Cog):
         user: discord.User,
         utama: discord.Asset | None,
         server: discord.Asset | None,
-        decoration: discord.Asset,
+        dekorasi_global: discord.Asset | str | None,
+        dekorasi_server: discord.Asset | str | None,
         link_u: str | None,
         link_s: str | None,
         jenis_label: str,
     ) -> tuple[discord.ui.Container, list[discord.File]] | None:
         """Avatar + frame (1 atau 2 avatar berdampingan). None kalau gagal."""
         
-        sumber = [
-            (label, aset, nama)
-            for label, aset, nama in (
-                ("global", utama, "avatar_global_frame"),
-                ("server", server, "avatar_server_frame"),
-            )
-            if aset is not None
-        ]
+        rencana: list[tuple[str, discord.Asset, discord.Asset | str, str]] = []
+        if utama is not None and dekorasi_global is not None:
+            rencana.append(("global", utama, dekorasi_global, "avatar_global_frame"))
+        if server is not None and dekorasi_server is not None:
+            rencana.append(("server", server, dekorasi_server, "avatar_server_frame"))
         
-        # Semua unduhan paralel, sekali per aset, ukuran secukupnya.
-        frame_bytes, *avatar_bytes = await asyncio.gather(
-            self._unduh_bytes(decoration.with_size(UNDUH_GABUNG).url),
-            *(self._unduh_bytes(aset.with_size(UNDUH_GABUNG).url) for _, aset, _ in sumber),
-        )
-        if not frame_bytes:
+        if not rencana:
             return None
         
-        pekerjaan = [
-            (label, nama, raw)
-            for (label, _, nama), raw in zip(sumber, avatar_bytes)
-            if raw
-        ]
+        url_frame_unduh = {
+            aset: u
+            for _, _, aset, _ in rencana
+            if (u := _url_dekorasi(aset, UNDUH_GABUNG)) is not None
+        }
+        url_unik = list(
+            dict.fromkeys(
+                [*(aset.with_size(UNDUH_GABUNG).url for _, aset, _, _ in rencana), *url_frame_unduh.values()]
+            )
+        )
+        hasil_unduh = await asyncio.gather(*(self._unduh_bytes(u) for u in url_unik))
+        peta_bytes = {u: b for u, b in zip(url_unik, hasil_unduh) if b}
+        
+        pekerjaan: list[tuple[str, str, str, bytes, bytes]] = []
+        for label, avatar_aset, frame_aset, nama in rencana:
+            raw_avatar = peta_bytes.get(avatar_aset.with_size(UNDUH_GABUNG).url)
+            u_frame = url_frame_unduh.get(frame_aset)
+            raw_frame = peta_bytes.get(u_frame) if u_frame else None
+            link_f = _url_dekorasi(frame_aset, 4096)
+            if raw_avatar and raw_frame and link_f:
+                pekerjaan.append((label, nama, link_f, raw_avatar, raw_frame))
+        
+        if not pekerjaan:
+            return None
+        
         mentah = await asyncio.gather(
             *(
-                self._di_pool(self._gabung_avatar_frame_blocking, raw, frame_bytes, nama)
-                for _, nama, raw in pekerjaan
+                self._di_pool(self._gabung_avatar_frame_blocking, raw_a, raw_f, nama)
+                for _, nama, _, raw_a, raw_f in pekerjaan
             )
         )
         hasil = [
-            HasilGabung(label, *res)
-            for (label, _, _), res in zip(pekerjaan, mentah)
+            HasilGabung(label, *res, link_f)
+            for (label, _, link_f, _, _), res in zip(pekerjaan, mentah)
             if res
         ]
         if not hasil:
             return None
         
-        link_frame = decoration.with_size(4096).url
         if len(hasil) > 1:
             kiri, kanan = hasil
+            if kiri.link_frame == kanan.link_frame:
+                info_frame = f"[Frame]({kiri.link_frame})"
+            else:
+                info_frame = (
+                    f"[Frame Global]({kiri.link_frame}) · [Frame Server]({kanan.link_frame})"
+                )
             footer = (
                 f"-# Kiri: {kiri.label} ({', '.join(_detail_aset(kiri.info, 'avatar'))})"
                 f"  ·  Kanan: {kanan.label} ({', '.join(_detail_aset(kanan.info, 'avatar'))})"
-                f"  ·  [Frame]({link_frame})"
+                f"  ·  {info_frame}"
             )
             warna = None
         else:
@@ -399,7 +463,7 @@ class PFP(commands.Cog):
             footer = "-# " + "  ·  ".join(
                 [
                     f"[{satu.label.capitalize()}]({sumber_link})",
-                    f"[Frame]({link_frame})",
+                    f"[Frame]({satu.link_frame})",
                     *_detail_aset(satu.info, "avatar"),
                 ]
             )
@@ -420,6 +484,7 @@ class PFP(commands.Cog):
         member: discord.Member | None,
         tipe: str,
         pakai_frame: bool = False,
+        guild: discord.Guild | None = None,
     ) -> tuple[discord.ui.Container, list[discord.File]]:
         
         if tipe == "avatar":
@@ -458,12 +523,29 @@ class PFP(commands.Cog):
         # kalau berhasil, statistik 4096px tidak pernah dibutuhkan (dulu tetap diunduh).
         catatan = None
         if tipe == "avatar" and pakai_frame:
-            decoration = getattr(user, "avatar_decoration", None) or (
-                getattr(member, "avatar_decoration", None) if member else None
+            raw_user, raw_member = await self._ambil_dekorasi_mentah(
+                guild or (member.guild if member else None),
+                user.id,
             )
-            if decoration:
+            dekorasi_global = _ekstrak_aset_dekorasi(
+                raw_user, getattr(user, "avatar_decoration", None)
+            )
+            dekorasi_server = _ekstrak_aset_dekorasi(
+                raw_member, getattr(member, "avatar_decoration", None) if member else None
+            )
+            # Jika member tidak punya dekorasi khusus server, gunakan dekorasi global untuk avatar server.
+            dekorasi_efektif_server = dekorasi_server or dekorasi_global
+            
+            if dekorasi_global or dekorasi_efektif_server:
                 gabungan = await self._buat_gabungan(
-                    user, utama, server, decoration, link_u, link_s, jenis_label
+                    user,
+                    utama,
+                    server,
+                    dekorasi_global,
+                    dekorasi_efektif_server,
+                    link_u,
+                    link_s,
+                    jenis_label,
                 )
                 if gabungan:
                     return gabungan
@@ -496,7 +578,6 @@ class PFP(commands.Cog):
         target: discord.Member | discord.User | None,
         ctx: commands.Context,
         perlu_banner: bool,
-        perlu_frame: bool = False,
     ) -> tuple[discord.User, discord.Member | None]:
         
         target_obj = target or ctx.author
@@ -511,10 +592,7 @@ class PFP(commands.Cog):
         else:
             user_obj = getattr(target_obj, "_user", target_obj)
         
-        butuh_fetch = (perlu_banner and getattr(user_obj, "banner", None) is None) or (
-            perlu_frame and getattr(user_obj, "avatar_decoration", None) is None
-        )
-        if butuh_fetch:
+        if perlu_banner and getattr(user_obj, "banner", None) is None:
             try:
                 user_obj = await self.bot.fetch_user(target_obj.id)
             except discord.HTTPException:
@@ -533,10 +611,13 @@ class PFP(commands.Cog):
             target,
             ctx,
             perlu_banner=(tipe == "banner"),
-            perlu_frame=(tipe == "avatar" and pakai_frame),
         )
         container, lampiran_files = await self.buat_container(
-            user_obj, member_obj, tipe, pakai_frame=pakai_frame
+            user_obj,
+            member_obj,
+            tipe,
+            pakai_frame=pakai_frame,
+            guild=ctx.guild,
         )
         
         view = discord.ui.LayoutView(timeout=None)
@@ -568,7 +649,6 @@ class PFP(commands.Cog):
     async def _urai_argumen_prefix(
         self, ctx: commands.Context, raw_args: str | None
     ) -> tuple[discord.Member | discord.User | None, bool]:
-        
         if not raw_args or not raw_args.strip():
             return None, False
         
@@ -634,7 +714,7 @@ class PFP(commands.Cog):
     # ------------------------------------------------------------------
     # Error handler (berlaku untuk semua command di cog ini)
     # ------------------------------------------------------------------
-    async def cog_command_error(self, ctx:commands.Context, error:Exception):
+    async def cog_command_error(self, ctx: commands.Context, error: Exception):
         while hasattr(error, "original"):
             error = error.original
         
@@ -665,5 +745,5 @@ class PFP(commands.Cog):
             await ctx.reply(f"**{judul}**\n{pesan}")
 
 
-async def setup(bot:commands.Bot):
+async def setup(bot: commands.Bot):
     await bot.add_cog(PFP(bot))

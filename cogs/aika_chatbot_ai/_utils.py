@@ -3,8 +3,9 @@
 import re
 
 import discord
+import emoji
 
-#from pylatexenc.latex2text import LatexNodes2Text (baris 20)
+#from pylatexenc.latex2text import LatexNodes2Text (baris 46)
 from ._config import (
     RE_PEMISAH_BAGIAN,
     RE_PROSES_MIKIR,
@@ -12,26 +13,8 @@ from ._config import (
     UKURAN_FILE_MAKS_BYTES,
 )
 
+
 _LATEX_CONVERTER = None
-
-def _get_latex_converter():
-    global _LATEX_CONVERTER
-    if _LATEX_CONVERTER is None:
-        from pylatexenc.latex2text import LatexNodes2Text
-        _LATEX_CONVERTER = LatexNodes2Text(
-            #keep_braces_around_math=False,
-            keep_inline_math=False,
-            keep_comments=False
-        )
-    return _LATEX_CONVERTER
-
-def proses_gambar(attachment: discord.Attachment) -> dict | None:
-    if attachment.size > UKURAN_FILE_MAKS_BYTES:
-        return None
-    return {
-        "type": "image_url",
-        "image_url": {"url": attachment.url}
-    }
 
 def ilangin_mention(teks: str) -> str:
     return teks.replace("@everyone", "`@everyone`").replace("@here", "`@here`")
@@ -49,6 +32,38 @@ def ekstrak_teksnya_doang(daftar_konten: list) -> str:
         elif item.get("type") == "image_url":
             kumpulan_teks.append("[User uploaded an image]")
     return " ".join(kumpulan_teks).strip()
+
+def emoji_saja(teks: str) -> bool:
+    if not teks or not teks.strip():
+        return False
+    
+    # Remove standard emojis
+    tanpa_emot = emoji.replace_emoji(teks, replace='')
+    
+    # Remove Discord custom emojis (format: <:name:id> or <a:name:id>)
+    tanpa_emot = re.sub(r'<a?:\w+:\d+>', '', tanpa_emot)
+    
+    tanpa_emot = tanpa_emot.strip()
+    return len(tanpa_emot) == 0
+
+def proses_gambar(attachment: discord.Attachment) -> dict | None:
+    if attachment.size > UKURAN_FILE_MAKS_BYTES:
+        return None
+    return {
+        "type": "image_url",
+        "image_url": {"url": attachment.url}
+    }
+
+def _get_latex_converter():
+    global _LATEX_CONVERTER
+    if _LATEX_CONVERTER is None:
+        from pylatexenc.latex2text import LatexNodes2Text
+        _LATEX_CONVERTER = LatexNodes2Text(
+            #keep_braces_around_math=False,
+            keep_inline_math=False,
+            keep_comments=False
+        )
+    return _LATEX_CONVERTER
 
 def sanitasi_matematika(teks: str) -> str:
     if not teks:

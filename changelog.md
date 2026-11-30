@@ -4,8 +4,23 @@ Perubahan pada bot akan dicatat di file ini.
 
 Changelog ini mengikuti format [Keep a Changelog](https//keepachangelog.com/en/1.1.0/) dan projek ini mengadopsi sistem [pemversian semantik (*Semantic Versioning*)](https//semver.org/spec/v2.0.0.html).
 
+## v3.7.0 - 30 Nov 2026
+### Penambahan
+- Aika sekarang bisa respon ke stiker!
+- Aika juga sekarang kalau kamu chat pakai emoji doang, dia bakal respon dengan emoji juga.
 
-## v3.6.0 - 27 Nov 2026
+### Perbaikan
+- Optimisasi penggunaan token pada AI chatbot.
+- Isi kodingan di `ai_chatbot.py` dirapiin dikit.
+- Sedikit bugfix di fitur fetching frame di command `avatar`.
+
+
+## v3.6.1 - 27 Nov 2026
+### Perbaikan
+- Fitur fetching frame pada command `avatar` diperbaiki supaya bisa ngebaca frame dalam server.
+
+
+## v3.6.0
 ### Penambahan
 - Fitur baru pada command `avatar`; sekarang bisa include dengan frame decoration.
   - Untuk prefix command, bisa eksekusi dengan `ak!pfp [(opsional) user / none=self] --frame`.

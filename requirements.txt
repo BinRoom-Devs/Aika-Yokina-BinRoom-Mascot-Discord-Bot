@@ -4,6 +4,7 @@ aiosqlite
 python-dotenv
 psutil
 groq
+emoji
 nicegui
 pillow
 resvg-py

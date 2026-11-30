@@ -93,6 +93,6 @@ class HapusIngatan(discord.ui.View):
 async def buat_ulang_konteks_standalone(interaction:discord.Interaction, message:discord.Message):
     cog = interaction.client.get_cog("AIPersona")
     if cog:
-        await cog._eksekusi_regenerate(interaction, message)
+        await cog.eksekusi_regenerate(interaction, message)
     else:
         await interaction.response.send_message("Fitur sedang tidak tersedia.", ephemeral=True)

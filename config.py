@@ -153,7 +153,7 @@ class Pengaturan(BaseSettings):
         description="Limit token per hari"
     )
     maksimal_token_respon: int = Field(
-        default=75,
+        default=120,
         description="Maksimal token per respons AI"
     )
     perkiraan_token_default: int = Field(
@@ -165,7 +165,7 @@ class Pengaturan(BaseSettings):
         description="ID role Discord untuk mode reasoning"
     )
     maksimal_konteks_channel: int = Field(
-        default=30,
+        default=12,
         description="Maksimal pesan konteks channel yang disimpan untuk referensi"
     )
     
@@ -182,6 +182,28 @@ class Pengaturan(BaseSettings):
     nama_penulis_leaderboard: str = Field(
         default="BinRoom Geometry Dash Players Leaderboard",
         description="Nama penulis untuk embed leaderboard"
+    )
+    
+    # URL eksternal untuk chatbot AI
+    url_info_model_ai: str = Field(
+        default="https://qwen.ai/blog?id=qwen3.6-27b",
+        description="URL info model AI Qwen"
+    )
+    url_github_repo: str = Field(
+        default="https://github.com/AbinDai/Aika-Yokina-BinRoom-Mascot-Discord-Bot",
+        description="URL repositori GitHub bot"
+    )
+    url_groq_icon: str = Field(
+        default="https://cdn.discordapp.com/attachments/863959650448703538/1541385549254885506/groq-icon-logo-png_seeklogo-605779.png?ex=6a8eb828&is=6a8d66a8&hm=210df3a52c0d20e870523919d668d7be881ca5c3862e4735e12c65f4955f762a&",
+        description="URL icon logo Groq"
+    )
+    url_groq_icon_colored: str = Field(
+        default="https://cdn.discordapp.com/attachments/863959650448703538/1541386627434414160/Groq_Icon_-_Coloured_-_338x512_-_zonalogo.com.png?ex=6a8d67a9&is=6a8c1629&hm=c61d6312865796f54c472103ae51b2151c003287f865e61473b29ec7d18d677a&",
+        description="URL icon Groq berwarna"
+    )
+    url_icon_bunga: str = Field(
+        default="https://cdn.discordapp.com/attachments/863959650448703538/1540201066455371888/bunga.png?ex=6a8b11c5&is=6a89c045&hm=2f7837e9e91cf914975584cb8ba5f001f80ea54d36c86e643547b1f23a111b26&",
+        description="URL icon bunga untuk footer"
     )
     
     

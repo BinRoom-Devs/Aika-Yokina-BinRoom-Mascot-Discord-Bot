@@ -18,13 +18,13 @@ class StatsButtonsView(discord.ui.View):
         
         self.add_item(discord.ui.Button(
             label="Info model AI",
-            url="https://qwen.ai/blog?id=qwen3.6-27b",
+            url=pengaturan.url_info_model_ai,
             style=discord.ButtonStyle.link 
         ))
         
         self.add_item(discord.ui.Button(
             label="Source code (repositori GitHub)",
-            url="https://github.com/AbinDai/Aika-Yokina-BinRoom-Mascot-Discord-Bot",
+            url=pengaturan.url_github_repo,
             style=discord.ButtonStyle.link
         ))
 
@@ -40,6 +40,47 @@ class AICommands(commands.Cog):
         if not cog:
             print("[Aika] Gagal menemukan instance cog 'AIPersona'.")
         return cog
+    
+    def _parse_rate_limit_meta(self, meta: dict) -> dict:
+        """Parse rate limit metadata dari API response."""
+        rem_rpd = int(meta.get("rem_req_daily", 0)) if str(meta.get("rem_req_daily")).isdigit() else 0
+        limit_rpd = int(meta.get("limit_req_daily", 1000)) if str(meta.get("limit_req_daily")).isdigit() else 1000
+        
+        rem_tpm = int(meta.get("rem_tok_min", 0)) if str(meta.get("rem_tok_min")).isdigit() else 0
+        limit_tpm = int(meta.get("limit_tok_min", 8000)) if str(meta.get("limit_tok_min")).isdigit() else 8000
+        
+        bar_rpd = self.bikin_progress_bar(rem_rpd, limit_rpd, panjang=12)
+        pct_rpd = int((rem_rpd / limit_rpd) * 100) if limit_rpd > 0 else 0
+        
+        bar_tpm = self.bikin_progress_bar(rem_tpm, limit_tpm, panjang=10)
+        pct_tpm = int((rem_tpm / limit_tpm) * 100) if limit_tpm > 0 else 0
+        
+        rpd_unix = self.ubah_reset_groq_ke_unix(meta.get("reset_req_daily"))
+        tpm_unix = self.ubah_reset_groq_ke_unix(meta.get("reset_tok_min"))
+        
+        rpd_str = f"<t:{rpd_unix}:R>" if rpd_unix else meta.get("reset_req_daily", "N/A")
+        tpm_str = f"<t:{tpm_unix}:R>" if tpm_unix else meta.get("reset_tok_min", "N/A")
+        
+        rpd_field_value = (
+            "```ansi\n"
+            f"0 [{bar_rpd}] {rem_rpd}\n"
+            "```\n"
+            f"-# Reset {rpd_str}"
+        )
+        
+        tpm_field_value = (
+            "```ansi\n"
+            f"0 [{bar_tpm}] {rem_tpm}\n"
+            "```\n"
+            f"-# Reset {tpm_str}"
+        )
+        
+        return {
+            "rpd_pct": pct_rpd,
+            "rpd_value": rpd_field_value,
+            "tpm_pct": pct_tpm,
+            "tpm_value": tpm_field_value
+        }
     
     def ubah_reset_groq_ke_unix(self, reset_str:str) -> int:
         if not reset_str or reset_str == "N/A":
@@ -112,44 +153,13 @@ class AICommands(commands.Cog):
         embed = discord.Embed(title="Kuota Chatbot Aika", color=0xF05237)
         embed.set_author(
             name="Ditenagai oleh Groq Qwen 3.8 27B",
-            icon_url="https://cdn.discordapp.com/attachments/863959650448703538/1541385549254885506/groq-icon-logo-png_seeklogo-605779.png?ex=6a8eb828&is=6a8d66a8&hm=210df3a52c0d20e870523919d668d7be881ca5c3862e4735e12c65f4955f762a&"
+            icon_url=pengaturan.url_groq_icon
         )
         
         if meta:
-            rem_rpd = int(meta.get("rem_req_daily", 0)) if str(meta.get("rem_req_daily")).isdigit() else 0
-            limit_rpd = int(meta.get("limit_req_daily", 1000)) if str(meta.get("limit_req_daily")).isdigit() else 1000
-            
-            rem_tpm = int(meta.get("rem_tok_min", 0)) if str(meta.get("rem_tok_min")).isdigit() else 0
-            limit_tpm = int(meta.get("limit_tok_min", 8000)) if str(meta.get("limit_tok_min")).isdigit() else 8000
-            
-            bar_rpd = self.bikin_progress_bar(rem_rpd, limit_rpd, panjang=12)
-            pct_rpd = int((rem_rpd / limit_rpd) * 100) if limit_rpd > 0 else 0
-            
-            bar_tpm = self.bikin_progress_bar(rem_tpm, limit_tpm, panjang=10)
-            pct_tpm = int((rem_tpm / limit_tpm) * 100) if limit_tpm > 0 else 0
-            
-            rpd_unix = self.ubah_reset_groq_ke_unix(meta.get("reset_req_daily"))
-            tpm_unix = self.ubah_reset_groq_ke_unix(meta.get("reset_tok_min"))
-            
-            rpd_str = f"<t:{rpd_unix}:R>" if rpd_unix else meta.get("reset_req_daily", "N/A")
-            tpm_str = f"<t:{tpm_unix}:R>" if tpm_unix else meta.get("reset_tok_min", "N/A")
-            
-            rpd_field_value = (
-                "```ansi\n"
-                f"0 [{bar_rpd}] {rem_rpd}\n"
-                "```\n"
-                f"-# Reset {rpd_str}"
-            )
-            
-            tpm_field_value = (
-                "```ansi\n"
-                f"0 [{bar_tpm}] {rem_tpm}\n"
-                "```\n"
-                f"-# Reset {tpm_str}"
-            )
-            
-            embed.add_field(name=f"Kuota request harian: {pct_rpd}%", value=rpd_field_value, inline=True)
-            embed.add_field(name=f"Kuota token per menit: {pct_tpm}%", value=tpm_field_value, inline=True)
+            rate_data = self._parse_rate_limit_meta(meta)
+            embed.add_field(name=f"Kuota request harian: {rate_data['rpd_pct']}%", value=rate_data['rpd_value'], inline=True)
+            embed.add_field(name=f"Kuota token per menit: {rate_data['tpm_pct']}%", value=rate_data['tpm_value'], inline=True)
         else:
             embed.description = "*Menunggu header respon pertama dari API...*"
         
@@ -184,17 +194,15 @@ class AICommands(commands.Cog):
             color=0xF05237,
         )
         
-        icon_footer = "https://cdn.discordapp.com/attachments/863959650448703538/1540201066455371888/bunga.png?ex=6a8c6345&is=6a8b11c5&hm=b8a5432ef12255a46f3f94d6490a5fa22e4517b5182b4a52aea2ae41da76b117&"
-        
         start_time = getattr(self.bot, "start_time", time.time())
         restart_wib = datetime.fromtimestamp(start_time, tz=wib_tz).strftime("%H:%M")
         
         embed.set_author(
             name="Ditenagai oleh Groq Qwen 3.8 27B",
-            icon_url="https://cdn.discordapp.com/attachments/863959650448703538/1541386627434414160/Groq_Icon_-_Colored_-_338x512_-_zonalogo.com.png?ex=6a8d67a9&is=6a8c1629&hm=c61d6312865796f54c472103ae51b2151c003287f865e61473b29ec7d18d677a&"
+            icon_url=pengaturan.url_groq_icon_colored
         )
-        embed.set_thumbnail(url="https://cdn.discordapp.com/attachments/863959650448703538/1541385549254885506/groq-icon-logo-png_seeklogo-605779.png?ex=6a8d66a8&is=6a8c1528&hm=00a831a2abda8bdc02f2cc949b86ca425cfd6b3de293825c35a9e92779000577&")
-        embed.set_footer(icon_url=icon_footer, text=f"Aika sempat restart pada {restart_wib} WIB")
+        embed.set_thumbnail(url=pengaturan.url_groq_icon)
+        embed.set_footer(icon_url=pengaturan.url_icon_bunga, text=f"Aika sempat restart pada {restart_wib} WIB")
         
         field_1_name = "Performa request terkini"
         if meta:
@@ -237,40 +245,9 @@ class AICommands(commands.Cog):
         embed.add_field(name=field_3_name, value=field_3_desc, inline=True)
         
         if meta:
-            rem_rpd = int(meta.get("rem_req_daily", 0)) if str(meta.get("rem_req_daily")).isdigit() else 0
-            limit_rpd = int(meta.get("limit_req_daily", 1000)) if str(meta.get("limit_req_daily")).isdigit() else 1000
-            
-            rem_tpm = int(meta.get("rem_tok_min", 0)) if str(meta.get("rem_tok_min")).isdigit() else 0
-            limit_tpm = int(meta.get("limit_tok_min", 8000)) if str(meta.get("limit_tok_min")).isdigit() else 8000
-            
-            bar_rpd = self.bikin_progress_bar(rem_rpd, limit_rpd, panjang=12)
-            pct_rpd = int((rem_rpd / limit_rpd) * 100) if limit_rpd > 0 else 0
-            
-            bar_tpm = self.bikin_progress_bar(rem_tpm, limit_tpm, panjang=10)
-            pct_tpm = int((rem_tpm / limit_tpm) * 100) if limit_tpm > 0 else 0
-            
-            rpd_unix = self.ubah_reset_groq_ke_unix(meta.get("reset_req_daily"))
-            tpm_unix = self.ubah_reset_groq_ke_unix(meta.get("reset_tok_min"))
-            
-            rpd_str = f"<t:{rpd_unix}:R>" if rpd_unix else meta.get("reset_req_daily", "N/A")
-            tpm_str = f"<t:{tpm_unix}:R>" if tpm_unix else meta.get("reset_tok_min", "N/A")
-            
-            rpd_field_value = (
-                "```ansi\n"
-                f"0 [{bar_rpd}] {rem_rpd}\n"
-                "```\n"
-                f"-# Reset {rpd_str}"
-            )
-            
-            tpm_field_value = (
-                "```ansi\n"
-                f"0 [{bar_tpm}] {rem_tpm}\n"
-                "```\n"
-                f"-# Reset {tpm_str}"
-            )
-            
-            embed.add_field(name=f"Kuota request harian: {pct_rpd}%", value=rpd_field_value, inline=True)
-            embed.add_field(name=f"Kuota token per menit: {pct_tpm}%", value=tpm_field_value, inline=True)
+            rate_data = self._parse_rate_limit_meta(meta)
+            embed.add_field(name=f"Kuota request harian: {rate_data['rpd_pct']}%", value=rate_data['rpd_value'], inline=True)
+            embed.add_field(name=f"Kuota token per menit: {rate_data['tpm_pct']}%", value=rate_data['tpm_value'], inline=True)
         else:
             embed.add_field(name="Kuota real-time Groq", value="*Menunggu header respon pertama dari API...*", inline=True)
         
@@ -326,7 +303,7 @@ class AICommands(commands.Cog):
         )
         embed.set_footer(
             text="Pesan paling lama akan dihapus otomatis saat penuh.\nMau hapus semua sekalian? Gunakan ak!reset-memori",
-            icon_url="https://cdn.discordapp.com/attachments/863959650448703538/1540201066455371888/bunga.png?ex=6a8b11c5&is=6a89c045&hm=2f7837e9e91cf914975584cb8ba5f001f80ea54d36c86e643547b1f23a111b26&"
+            icon_url=pengaturan.url_icon_bunga
         )
         embed.set_thumbnail(url=ctx.author.display_avatar.url)
         
