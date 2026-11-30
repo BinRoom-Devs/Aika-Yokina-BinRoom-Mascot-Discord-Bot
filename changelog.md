@@ -4,7 +4,13 @@ Perubahan pada bot akan dicatat di file ini.
 
 Changelog ini mengikuti format [Keep a Changelog](https//keepachangelog.com/en/1.1.0/) dan projek ini mengadopsi sistem [pemversian semantik (*Semantic Versioning*)](https//semver.org/spec/v2.0.0.html).
 
-## v3.7.0 - 30 Nov 2026
+
+## v3.7.1 - 30 Nov 2026
+### Perbaikan
+- Instruksi pembatas kalimat ke chatbot AI dibungkus supaya kondisional, biar hasil pesan pada mode reasoning tidak terhalang.
+
+
+## v3.7.0
 ### Penambahan
 - Aika sekarang bisa respon ke stiker!
 - Aika juga sekarang kalau kamu chat pakai emoji doang, dia bakal respon dengan emoji juga.

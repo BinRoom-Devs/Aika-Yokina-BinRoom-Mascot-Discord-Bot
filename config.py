@@ -161,7 +161,7 @@ class Pengaturan(BaseSettings):
         description="Perkiraan token default untuk setiap pesan"
     )
     id_role_reasoning: int = Field(
-        default=1556752402550489152,
+        default=1548693945729556560,
         description="ID role Discord untuk mode reasoning"
     )
     maksimal_konteks_channel: int = Field(
